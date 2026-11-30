@@ -193,7 +193,7 @@ public class VocabService extends Service implements RecognitionListener, TextTo
                 closeFeed();
                 if (readPfd != null) { try { readPfd.close(); } catch (IOException ignored) {} }
                 readPfd = pipe[0];
-                feed = new ParcelFileDescriptor.AutoCloseOutputStream(pipe[1]);
+                feed = new Feed(new ParcelFileDescriptor.AutoCloseOutputStream(pipe[1]));
                 i.putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, readPfd);
                 i.putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, 1);
                 i.putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_ENCODING, AudioFormat.ENCODING_PCM_16BIT);
@@ -202,8 +202,19 @@ public class VocabService extends Service implements RecognitionListener, TextTo
             } catch (IOException ignored) {}
         }
         status((modeEn() ? "영어 단어를 말하세요" : "뜻을 한국어로 말하세요") + (sessionBoost ? " (소곤소곤 모드)" : ""));
+        h.removeCallbacks(watchdog);
+        h.postDelayed(watchdog, 12000);
         try { sr.startListening(i); } catch (Exception e) { resetRecognizer(800); }
     }
+
+    /** 인식기가 12초 동안 아무 답이 없으면 새로 시작 (멈춤 방지) */
+    private final Runnable watchdog = () -> {
+        if (!running || handled) return;
+        handled = true;
+        closeFeed();
+        status("다시 듣는 중…");
+        resetRecognizer(200);
+    };
 
     private void resetRecognizer(long delay) {
         if (sr != null) { try { sr.destroy(); } catch (Exception ignored) {} sr = null; }
@@ -212,6 +223,7 @@ public class VocabService extends Service implements RecognitionListener, TextTo
 
     @Override public void onResults(Bundle b) {
         h.removeCallbacks(commit);
+        h.removeCallbacks(watchdog);
         closeFeed();
         if (handled) return;
         handled = true;
@@ -223,6 +235,7 @@ public class VocabService extends Service implements RecognitionListener, TextTo
 
     @Override public void onError(int e) {
         h.removeCallbacks(commit);
+        h.removeCallbacks(watchdog);
         closeFeed();
         if (!running || handled) return;
         // 인식기가 넘겨준 소리를 못 받는 폰이면 일반 모드로 전환
@@ -272,6 +285,7 @@ public class VocabService extends Service implements RecognitionListener, TextTo
         if (handled || lastPartial == null) return;
         handled = true;
         errCount = 0;
+        h.removeCallbacks(watchdog);
         try { sr.cancel(); } catch (Exception ignored) {}
         closeFeed();
         handle(lastPartial);
@@ -301,7 +315,38 @@ public class VocabService extends Service implements RecognitionListener, TextTo
     private android.media.audiofx.NoiseSuppressor ns;
     private Thread pump;
     private volatile boolean pumping;
-    private volatile OutputStream feed;
+    private volatile Feed feed;
+
+    /**
+     * 인식기로 소리를 보내는 통로. 녹음 스레드가 절대 멈추지 않도록
+     * 따로 쓰기 스레드를 두고, 밀리면 오래된 소리는 버린다.
+     * (이전 버전: 인식기가 읽기를 멈추면 녹음 스레드가 영원히 멈춰서 두 번째부터 인식이 안 됐음)
+     */
+    static final class Feed {
+        final OutputStream os;
+        final java.util.concurrent.LinkedBlockingQueue<byte[]> q = new java.util.concurrent.LinkedBlockingQueue<>(25); // 약 1초
+        volatile boolean open = true;
+        final Thread t;
+        Feed(OutputStream os) {
+            this.os = os;
+            t = new Thread(() -> {
+                try {
+                    while (open) {
+                        byte[] b = q.poll(200, java.util.concurrent.TimeUnit.MILLISECONDS);
+                        if (b != null) os.write(b);
+                    }
+                } catch (Exception ignored) {
+                } finally {
+                    open = false;
+                    try { os.close(); } catch (IOException ignored) {}
+                }
+            }, "voca-feed");
+            t.setDaemon(true);
+            t.start();
+        }
+        void offer(byte[] b) { if (open && !q.offer(b)) { q.poll(); q.offer(b); } }
+        void close() { open = false; q.clear(); t.interrupt(); }
+    }
     private ParcelFileDescriptor readPfd;
     private boolean boostOk = true, sessionBoost, ready;
     private int boostFails = 0;
@@ -359,7 +404,7 @@ public class VocabService extends Service implements RecognitionListener, TextTo
             while (pumping) {
                 int n = r.read(buf, 0, buf.length);
                 if (n <= 0) continue;
-                OutputStream o = feed;
+                Feed o = feed;
                 float g = prefs.getInt("gain", 6);
                 boolean sep = prefs.getBoolean("separate", true);
                 double sumRaw = 0, sumF = 0;
@@ -397,7 +442,7 @@ public class VocabService extends Service implements RecognitionListener, TextTo
                     out[2 * j] = (byte) sv;
                     out[2 * j + 1] = (byte) (sv >> 8);
                 }
-                try { o.write(out, 0, n * 2); } catch (IOException e) { feed = null; }
+                o.offer(java.util.Arrays.copyOf(out, n * 2));   // 절대 막히지 않음
             }
         }, "voca-pump");
         pump.start();
@@ -435,9 +480,11 @@ public class VocabService extends Service implements RecognitionListener, TextTo
     }
 
     private void closeFeed() {
-        OutputStream o = feed;
+        Feed o = feed;
         feed = null;
-        if (o != null) { try { o.close(); } catch (IOException ignored) {} }
+        if (o != null) o.close();
+        // 인식기가 다 쓴 통로의 읽는 쪽도 닫아서 쓰기 스레드가 바로 끝나게 함
+        if (readPfd != null) { try { readPfd.close(); } catch (IOException ignored) {} readPfd = null; }
     }
 
     private void stopPump() {
