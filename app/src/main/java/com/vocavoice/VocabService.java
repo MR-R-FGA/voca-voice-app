@@ -48,6 +48,7 @@ public class VocabService extends Service implements RecognitionListener, TextTo
         /** 마이크 소리 크기 0~100. raw=원래 소리, boosted=키운 소리(-1이면 없음) */
         void onLevel(int raw, int boosted);
         void onInput(String name);
+        void onRecent();
     }
 
     public static Ui ui;
@@ -392,6 +393,8 @@ public class VocabService extends Service implements RecognitionListener, TextTo
         if (readPfd != null) { try { readPfd.close(); } catch (IOException ignored) {} readPfd = null; }
     }
 
+    private String[] pending;   // {모드, 들은 말, 추측한 단어}
+
     /* ---------- 처리 ---------- */
     private void handle(List<String> alts) {
         String said = alts.get(0).trim();
@@ -414,7 +417,26 @@ public class VocabService extends Service implements RecognitionListener, TextTo
         }
 
         boolean en = modeEn();
-        Vocab.Result r = en ? vocab.findEn(alts) : vocab.findKo(alts);
+        // “혹시 ○○?” 다음에 “yes/맞아” 라고 하면 그 발음을 기억
+        if (pending != null) {
+            String[] pd = pending;
+            pending = null;
+            if (cmd.matches("yes|yeah|yep|right|correct|맞아|맞아요|응|네|예|ok|okay")) {
+                Learn.put(this, "en".equals(pd[0]), pd[1], pd[2]);
+                if (ui != null) { ui.onCard(pd[2], "발음 기억함 ✓"); ui.onRecent(); }
+                say("기억할게요", "ko");
+                speakNext();
+                return;
+            }
+            if (cmd.matches("no|nope|nah|아니|아니야|아니요|아뇨")) {
+                say("알겠어요. 다시 말해 주세요", "ko");
+                speakNext();
+                return;
+            }
+        }
+        Vocab.Result r = Learn.find(this, vocab, en, alts);
+        Learn.addRecent(en, said, r.hits.isEmpty() ? "" : r.hits.get(0).en);
+        if (ui != null) ui.onRecent();
         boolean echo = prefs.getBoolean("echo", false);
         if (r.hits.isEmpty()) {
             if (ui != null) ui.onCard(said, "단어장에 없음");
@@ -425,6 +447,7 @@ public class VocabService extends Service implements RecognitionListener, TextTo
             if (r.guess) { say("혹시", "ko"); say(w.en, "en"); }
             else if (echo) say(w.en, "en");
             say(w.ko(), "ko");
+            if (r.guess) { say("맞으면 예스", "ko"); pending = new String[]{"en", said, w.en}; }
         } else {
             List<String> ens = new ArrayList<>();
             for (Vocab.Word w : r.hits) ens.add(w.en);

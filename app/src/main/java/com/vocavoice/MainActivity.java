@@ -18,6 +18,14 @@ import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
+import android.app.AlertDialog;
+import android.widget.EditText;
+import android.widget.ListView;
+import android.widget.ArrayAdapter;
+import android.text.Editable;
+import android.text.TextWatcher;
+import java.util.ArrayList;
+import java.util.List;
 import android.content.res.ColorStateList;
 import android.widget.ScrollView;
 import android.widget.SeekBar;
@@ -37,6 +45,8 @@ public class MainActivity extends Activity implements VocabService.Ui {
     ProgressBar barRaw, barBoost;
     TextView inputLbl, rawLbl, boostLbl;
     boolean wantTest;
+    LinearLayout recentList;
+    TextView learnCount;
 
     @Override
     protected void onCreate(Bundle b) {
@@ -155,6 +165,28 @@ public class MainActivity extends Activity implements VocabService.Ui {
         box3.addView(a);
         col.addView(box3);
 
+        // 발음 학습
+        LinearLayout lb = box();
+        TextView lt = text("내 발음 학습", 15, INK);
+        lt.setTypeface(Typeface.DEFAULT_BOLD);
+        lb.addView(lt);
+        lb.addView(text("잘못 알아들은 말 옆의 ‘고치기’를 눌러 맞는 단어를 고르면, 다음부터 그렇게 들려도 그 단어로 답해요. “혹시 ○○?” 하고 물을 때 “yes”라고 하면 자동으로 기억해요.", 12, MUTE));
+        learnCount = text("", 13, MUTE);
+        learnCount.setPadding(0, dp(6), 0, dp(4));
+        lb.addView(learnCount);
+        recentList = new LinearLayout(this);
+        recentList.setOrientation(LinearLayout.VERTICAL);
+        lb.addView(recentList);
+        Button clearLearn = button("학습 내용 모두 지우기", BTN, INK);
+        clearLearn.setOnClickListener(v -> new AlertDialog.Builder(this)
+                .setMessage("기억한 발음을 모두 지울까요?")
+                .setPositiveButton("지우기", (d, w) -> { Learn.clear(this); onRecent(); })
+                .setNegativeButton("취소", null).show());
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(-1, dp(44));
+        clp.topMargin = dp(8);
+        lb.addView(clearLearn, clp);
+        col.addView(lb);
+
         // 설정
         LinearLayout box4 = box();
         CheckBox echo = new CheckBox(this);
@@ -238,6 +270,7 @@ public class MainActivity extends Activity implements VocabService.Ui {
         VocabService.ui = this;
         onRunning(VocabService.running);
         onStatus(VocabService.lastStatus);
+        onRecent();
         setMode(prefs.getString("mode", "en"));
         if (!checkedUpdate && !VocabService.running && prefs.getBoolean("autoUpdate", true)) {
             checkedUpdate = true;
@@ -346,6 +379,69 @@ public class MainActivity extends Activity implements VocabService.Ui {
             boostLbl.setText(boosted < 0 ? "키운 소리 (소곤소곤 모드 꺼짐)" : "키운 소리 " + boosted + (boosted >= 98 ? "  ⚠ 너무 큼" : ""));
         });
     }
+    @Override public void onRecent() {
+        runOnUiThread(() -> {
+            learnCount.setText("기억한 발음 " + Learn.size(this) + "개 · 최근 들은 말");
+            recentList.removeAllViews();
+            List<String[]> rs = Learn.recentCopy();
+            if (rs.isEmpty()) recentList.addView(text("아직 없어요", 13, MUTE));
+            for (String[] r : rs) {
+                LinearLayout row = new LinearLayout(this);
+                row.setGravity(Gravity.CENTER_VERTICAL);
+                row.setPadding(0, dp(4), 0, dp(4));
+                TextView t = text("“" + r[1] + "” → " + (r[2].isEmpty() ? "없음" : r[2]), 14, r[2].isEmpty() ? 0xFFFF8A80 : INK);
+                row.addView(t, new LinearLayout.LayoutParams(0, -2, 1f));
+                Button fix = button("고치기", BTN, INK);
+                fix.setTextSize(13);
+                fix.setOnClickListener(v -> pickWord("en".equals(r[0]), r[1]));
+                row.addView(fix, new LinearLayout.LayoutParams(dp(84), dp(40)));
+                recentList.addView(row);
+            }
+        });
+    }
+
+    /** 단어장에서 맞는 단어 고르기 (검색 가능) */
+    void pickWord(boolean en, String heard) {
+        Vocab v = Vocab.load(this);
+        List<String> all = new ArrayList<>();
+        for (Vocab.Word w : v.words) all.add(w.en + "  ·  " + w.ko());
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(16), dp(8), dp(16), 0);
+        EditText search = new EditText(this);
+        search.setHint("검색 (영어나 뜻)");
+        search.setSingleLine(true);
+        box.addView(search);
+        ListView lv = new ListView(this);
+        ArrayAdapter<String> ad = new ArrayAdapter<>(this, android.R.layout.simple_list_item_1, new ArrayList<>(all));
+        lv.setAdapter(ad);
+        box.addView(lv, new LinearLayout.LayoutParams(-1, dp(360)));
+        AlertDialog dlg = new AlertDialog.Builder(this)
+                .setTitle("“" + heard + "” 은(는) 어떤 단어?")
+                .setView(box)
+                .setNegativeButton("취소", null)
+                .create();
+        search.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence c, int a, int b, int d) {}
+            @Override public void onTextChanged(CharSequence c, int a, int b, int d) {}
+            @Override public void afterTextChanged(Editable e) {
+                String q = e.toString().trim().toLowerCase();
+                ad.clear();
+                for (String x : all) if (q.isEmpty() || x.toLowerCase().contains(q)) ad.add(x);
+                ad.notifyDataSetChanged();
+            }
+        });
+        lv.setOnItemClickListener((parent, view, pos, id) -> {
+            String item = ad.getItem(pos);
+            String word = item.substring(0, item.indexOf("  ·  "));
+            if (Learn.put(this, en, heard, word)) onStatus("기억했어요: “" + heard + "” → " + word);
+            else onStatus("이 말은 기억할 수 없어요");
+            onRecent();
+            dlg.dismiss();
+        });
+        dlg.show();
+    }
+
     @Override public void onInput(String name) { runOnUiThread(() -> inputLbl.setText("입력 장치: " + name)); }
     @Override public void onRunning(boolean r) {
         runOnUiThread(() -> {
