@@ -209,8 +209,8 @@ public class VocabService extends Service implements RecognitionListener, TextTo
 
     /** 인식기가 12초 동안 아무 답이 없으면 새로 시작 (멈춤 방지) */
     private final Runnable watchdog = () -> {
-        if (!running || handled) return;
-        handled = true;
+        if (!running || this.handled) return;
+        this.handled = true;
         closeFeed();
         status("다시 듣는 중…");
         resetRecognizer(200);
