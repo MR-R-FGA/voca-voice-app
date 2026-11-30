@@ -15,6 +15,7 @@ android {
         applicationId "com.vocavoice"
         minSdk 31
         targetSdk 35
+        ndk { abiFilters 'arm64-v8a' }   // 갤럭시 S24용만 넣어서 APK 크기 줄임
         // GitHub에서 빌드할 때마다 번호가 1씩 올라감 (자동 업데이트 비교용)
         versionCode((System.getenv("GITHUB_RUN_NUMBER") ?: "1") as int)
         versionName "1." + (System.getenv("GITHUB_RUN_NUMBER") ?: "0")
