@@ -143,6 +143,23 @@ public class MainActivity extends Activity implements VocabService.Ui {
         });
         box4.addView(rateLbl);
         box4.addView(rate);
+        CheckBox auto = new CheckBox(this);
+        auto.setText("자동 업데이트 (앱을 열 때 확인)");
+        auto.setTextColor(INK);
+        auto.setTextSize(15);
+        auto.setChecked(prefs.getBoolean("autoUpdate", true));
+        auto.setOnCheckedChangeListener((c, on) -> prefs.edit().putBoolean("autoUpdate", on).apply());
+        box4.addView(auto);
+        Button upd = button("지금 업데이트 확인", BTN, INK);
+        upd.setOnClickListener(v -> {
+            if (VocabService.running) { onStatus("듣기를 멈춘 뒤에 업데이트할 수 있어요"); return; }
+            onStatus("업데이트 확인 중…");
+            Updater.check(this, true, this::onStatus);
+        });
+        box4.addView(upd, new LinearLayout.LayoutParams(-1, dp(48)));
+        TextView ver = text("", 13, MUTE);
+        try { ver.setText("현재 버전 v" + getPackageManager().getPackageInfo(getPackageName(), 0).getLongVersionCode()); } catch (Exception ignored) {}
+        box4.addView(ver);
         box4.addView(text("“모드 바꿔” / “switch” 라고 말하면 방향이 바뀌고, “그만” / “stop” 이면 멈춥니다. 시작한 뒤에는 화면을 꺼도 됩니다. 이어폰 연결이 끊기면 즉시 멈춰요.", 13, MUTE));
         col.addView(box4);
 
@@ -161,7 +178,13 @@ public class MainActivity extends Activity implements VocabService.Ui {
         onRunning(VocabService.running);
         onStatus(VocabService.lastStatus);
         setMode(prefs.getString("mode", "en"));
+        if (!checkedUpdate && !VocabService.running && prefs.getBoolean("autoUpdate", true)) {
+            checkedUpdate = true;
+            Updater.check(this, false, this::onStatus);
+        }
     }
+
+    static boolean checkedUpdate;
 
     @Override protected void onPause() {
         super.onPause();

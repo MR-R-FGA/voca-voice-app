@@ -113,7 +113,7 @@ public class VocabService extends Service implements RecognitionListener, TextTo
             @Override public void onDone(String id) { h.post(VocabService.this::speakNext); }
             @Override public void onError(String id) { h.post(VocabService.this::speakNext); }
         });
-        h.postDelayed(this::listen, 1200); // 블루투스 통화 연결이 자리잡을 시간
+        h.postDelayed(this::listen, 700); // 블루투스 통화 연결이 자리잡을 시간
     }
 
     /* ---------- 이어폰 ---------- */
@@ -152,7 +152,13 @@ public class VocabService extends Service implements RecognitionListener, TextTo
         i.putExtra(RecognizerIntent.EXTRA_LANGUAGE, lang);
         i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, lang);
         i.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5);
-        i.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false);
+        i.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true);
+        // 말이 끝났다고 판단하는 침묵 시간을 짧게 (지원하는 인식기에서만 적용됨)
+        i.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 500L);
+        i.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 400L);
+        i.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 300L);
+        handled = false;
+        lastPartialText = "";
         i.putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, getPackageName());
         status(modeEn() ? "영어 단어를 말하세요" : "뜻을 한국어로 말하세요");
         try { sr.startListening(i); } catch (Exception e) { resetRecognizer(800); }
@@ -164,18 +170,22 @@ public class VocabService extends Service implements RecognitionListener, TextTo
     }
 
     @Override public void onResults(Bundle b) {
+        h.removeCallbacks(commit);
+        if (handled) return;
+        handled = true;
         errCount = 0;
         ArrayList<String> list = b.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
-        if (list == null || list.isEmpty()) { h.postDelayed(this::listen, 200); return; }
+        if (list == null || list.isEmpty()) { h.postDelayed(this::listen, 50); return; }
         handle(list);
     }
 
     @Override public void onError(int e) {
-        if (!running) return;
+        h.removeCallbacks(commit);
+        if (!running || handled) return;
         switch (e) {
             case SpeechRecognizer.ERROR_NO_MATCH:
             case SpeechRecognizer.ERROR_SPEECH_TIMEOUT:
-                h.postDelayed(this::listen, 150);
+                h.postDelayed(this::listen, 50);
                 break;
             case SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS:
                 stopAll("마이크 권한이 없어요");
@@ -192,7 +202,35 @@ public class VocabService extends Service implements RecognitionListener, TextTo
     @Override public void onRmsChanged(float v) {}
     @Override public void onBufferReceived(byte[] b) {}
     @Override public void onEndOfSpeech() {}
-    @Override public void onPartialResults(Bundle b) {}
+    /* 빠른 반응: 중간 결과가 단어장 단어와 정확히 맞고 잠깐(0.45초) 그대로면
+       말이 끝나기를 기다리지 않고 바로 답한다 */
+    private boolean handled;
+    private String lastPartialText = "";
+    private List<String> lastPartial;
+    private final Runnable commit = () -> {
+        if (handled || lastPartial == null) return;
+        handled = true;
+        errCount = 0;
+        try { sr.cancel(); } catch (Exception ignored) {}
+        handle(lastPartial);
+    };
+
+    @Override public void onPartialResults(Bundle b) {
+        if (handled || !running) return;
+        ArrayList<String> list = b.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
+        if (list == null || list.isEmpty()) return;
+        String t = list.get(0).trim();
+        if (t.isEmpty() || t.equals(lastPartialText)) return;
+        lastPartialText = t;
+        lastPartial = list;
+        h.removeCallbacks(commit);
+        String cmd = t.replaceAll("\\s", "").toLowerCase(Locale.ROOT);
+        boolean isCmd = cmd.matches("그만|멈춰|stop|quit|모드바꿔|switch|switchmode|changemode");
+        boolean exact = false;   // 중간 결과는 단어와 완전히 같을 때만 바로 답함
+        if (modeEn()) { String n = Vocab.normEn(t); if (!n.isEmpty()) for (Vocab.Word w : vocab.words) if (Vocab.normEn(w.en).equals(n)) { exact = true; break; } }
+        else { String n = Vocab.normKo(t); if (!n.isEmpty()) outer: for (Vocab.Word w : vocab.words) for (String x : w.senses) if (Vocab.normKo(x).equals(n)) { exact = true; break outer; } }
+        if (isCmd || exact) h.postDelayed(commit, 450);
+    }
     @Override public void onEvent(int t, Bundle b) {}
 
     /* ---------- 처리 ---------- */
@@ -244,7 +282,7 @@ public class VocabService extends Service implements RecognitionListener, TextTo
 
     private void speakNext() {
         if (!running) return;
-        if (queue.isEmpty()) { h.postDelayed(this::listen, 300); return; }
+        if (queue.isEmpty()) { h.postDelayed(this::listen, 60); return; }
         String[] p = queue.remove(0);
         if ("#STOP".equals(p[0])) { stopAll("멈춤"); return; }
         if (!btOk()) { stopAll("블루투스 이어폰이 없어서 멈췄어요"); return; }
