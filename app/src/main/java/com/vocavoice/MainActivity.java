@@ -46,6 +46,8 @@ public class MainActivity extends Activity implements VocabService.Ui {
     TextView noiseLbl;
     TextView inputLbl, rawLbl, boostLbl;
     boolean wantTest;
+    Button engG, engV, voskDl;
+    TextView voskInfo;
     LinearLayout recentList;
     TextView learnCount;
 
@@ -220,6 +222,33 @@ public class MainActivity extends Activity implements VocabService.Ui {
 
         // 설정
         LinearLayout box4 = box();
+        TextView et = text("영어 → 뜻 인식 엔진", 15, INK);
+        et.setTypeface(Typeface.DEFAULT_BOLD);
+        box4.addView(et);
+        LinearLayout eng = new LinearLayout(this);
+        eng.setPadding(0, dp(6), 0, dp(4));
+        engG = button("Google", BTN, INK);
+        engV = button("Vosk (내 단어장만)", BTN, INK);
+        engG.setOnClickListener(v -> setEngine("google"));
+        engV.setOnClickListener(v -> setEngine("vosk"));
+        eng.addView(engG, weight());
+        eng.addView(space(8));
+        eng.addView(engV, weight());
+        box4.addView(eng);
+        voskInfo = text("", 13, MUTE);
+        box4.addView(voskInfo);
+        voskDl = button("Vosk 영어 모델 받기 (약 40MB)", BTN, INK);
+        voskDl.setOnClickListener(v -> {
+            voskDl.setEnabled(false);
+            VoskEngine.download(this, (msg, done) -> runOnUiThread(() -> {
+                voskInfo.setText(msg);
+                if (done) { voskDl.setEnabled(true); refreshEngine(); voskInfo.setText(msg); }
+            }));
+        });
+        LinearLayout.LayoutParams vlp = new LinearLayout.LayoutParams(-1, dp(44));
+        vlp.topMargin = dp(6);
+        box4.addView(voskDl, vlp);
+        refreshEngine();
         CheckBox echo = new CheckBox(this);
         echo.setText("질문 단어도 같이 읽기");
         echo.setTextColor(INK);
@@ -385,6 +414,23 @@ public class MainActivity extends Activity implements VocabService.Ui {
         Vocab v = Vocab.load(this);
         count.setText(v.name + " · 단어 " + v.words.size() + "개");
         if (VocabService.running) startService(new Intent(this, VocabService.class).setAction(VocabService.ACTION_RELOAD));
+    }
+
+    void setEngine(String e) {
+        prefs.edit().putString("engine", e).apply();
+        refreshEngine();
+        if (VocabService.running) onStatus("엔진 변경은 다시 시작하면 적용돼요");
+    }
+
+    void refreshEngine() {
+        boolean vosk = "vosk".equals(prefs.getString("engine", "google"));
+        boolean has = VoskEngine.installed(this);
+        style(engG, vosk ? BTN : ACC, vosk ? INK : BG);
+        style(engV, vosk ? ACC : BTN, vosk ? BG : INK);
+        voskDl.setVisibility(vosk && !has ? View.VISIBLE : View.GONE);
+        voskInfo.setText(!vosk ? "아무 말이나 받아적은 뒤 단어장에서 찾아요. 뜻 → 영어는 항상 Google이에요."
+                : has ? "Vosk 준비됨 ✓ 인터넷 없이, 단어장 단어만 골라서 알아들어요. (뜻 → 영어는 Google)"
+                : "Vosk를 쓰려면 모델을 한 번 받아야 해요. 와이파이에서 받으세요.");
     }
 
     void setMode(String m) {

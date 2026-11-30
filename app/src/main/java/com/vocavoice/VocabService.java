@@ -87,7 +87,7 @@ public class VocabService extends Service implements RecognitionListener, TextTo
     public int onStartCommand(Intent intent, int flags, int startId) {
         String act = intent != null ? intent.getAction() : null;
         if (ACTION_STOP.equals(act)) { stopAll("멈춤"); return START_NOT_STICKY; }
-        if (ACTION_RELOAD.equals(act)) { vocab = Vocab.load(this); return START_NOT_STICKY; }
+        if (ACTION_RELOAD.equals(act)) { vocab = Vocab.load(this); if (running) prepareVosk(null); return START_NOT_STICKY; }
         if (running) return START_NOT_STICKY;
         testMode = ACTION_TEST.equals(act);
 
@@ -137,7 +137,7 @@ public class VocabService extends Service implements RecognitionListener, TextTo
             @Override public void onDone(String id) { h.post(VocabService.this::speakNext); }
             @Override public void onError(String id) { h.post(VocabService.this::speakNext); }
         });
-        h.postDelayed(this::listen, 700); // 블루투스 통화 연결이 자리잡을 시간
+        prepareVosk(() -> h.postDelayed(this::listen, 500)); // 블루투스 통화 연결이 자리잡을 시간
     }
 
     /* ---------- 이어폰 ---------- */
@@ -166,6 +166,16 @@ public class VocabService extends Service implements RecognitionListener, TextTo
     private void listen() {
         if (!running) return;
         if (!btOk()) { stopAll("블루투스 이어폰이 없어서 멈췄어요"); return; }
+        voskListening = false;
+        if (useVosk()) {
+            if (!startPump()) { stopAll("이어폰 마이크를 열지 못했어요"); return; }
+            handled = false;
+            voskReset = true;
+            voskListening = true;
+            sessionBoost = true;   // 소리 막대는 직접 녹음한 값으로 표시
+            status("영어 단어를 말하세요 (Vosk · 내 단어장 " + vocab.words.size() + "개)");
+            return;
+        }
         if (sr == null) {
             sr = SpeechRecognizer.createSpeechRecognizer(this);
             sr.setRecognitionListener(this);
@@ -395,6 +405,7 @@ public class VocabService extends Service implements RecognitionListener, TextTo
         pump = new Thread(() -> {
             short[] buf = new short[640];          // 40ms
             float[] f = new float[640];
+            short[] ps = new short[640];
             int chunk = 0;
             byte[] out = new byte[1280];
             Biquad hp = Biquad.highPass(RATE, 90), lp = Biquad.lowPass(RATE, 3800);  // 목소리 대역만 남김
@@ -433,16 +444,31 @@ public class VocabService extends Service implements RecognitionListener, TextTo
                     final boolean vv = voice || hang > 0;
                     h.post(() -> { if (ui != null) { ui.onLevel(lr, lb); ui.onNoise(ln, vv); } });
                 }
-                if (o == null) continue;           // 말하는 동안엔 버림
+                org.vosk.Recognizer vr = voskRec;
+                boolean toVosk = vr != null && voskListening;
+                if (o == null && !toVosk) continue;           // 말하는 동안엔 버림
                 for (int j = 0; j < n; j++) {
                     float v = f[j] * g * gate, a = Math.abs(v);
                     if (a > 20000f) a = 20000f + (a - 20000f) * 0.15f;   // 부드럽게 눌러서 찢어짐 방지
                     if (a > 32767f) a = 32767f;
                     int sv = (int) (v < 0 ? -a : a);
+                    ps[j] = (short) sv;
                     out[2 * j] = (byte) sv;
                     out[2 * j + 1] = (byte) (sv >> 8);
                 }
-                o.offer(java.util.Arrays.copyOf(out, n * 2));   // 절대 막히지 않음
+                if (o != null) o.offer(java.util.Arrays.copyOf(out, n * 2));   // 절대 막히지 않음
+                if (toVosk) {
+                    try {
+                        if (voskReset) { voskReset = false; vr.reset(); }
+                        if (vr.acceptWaveForm(ps, n)) {           // 말 한 덩어리가 끝남
+                            List<String> alts = VoskEngine.parse(vr.getResult());
+                            if (!alts.isEmpty() && voskListening) {
+                                voskListening = false;
+                                h.post(() -> onVosk(alts));
+                            }
+                        }
+                    } catch (Exception ignored) {}
+                }
             }
         }, "voca-pump");
         pump.start();
@@ -497,6 +523,46 @@ public class VocabService extends Service implements RecognitionListener, TextTo
     }
 
     private String[] pending;   // {모드, 들은 말, 추측한 단어}
+
+    /* ---------- Vosk (영어 → 뜻, 내 단어장 단어만 알아들음) ---------- */
+    private volatile org.vosk.Recognizer voskRec;
+    private volatile boolean voskListening, voskReset;
+
+    private boolean wantVosk() { return "vosk".equals(prefs.getString("engine", "google")); }
+    private boolean useVosk() { return modeEn() && wantVosk() && voskRec != null; }
+
+    /** 단어장으로 Vosk 인식기 만들기 (모델 불러오기는 1~2초 걸려서 따로 스레드에서) */
+    private void prepareVosk(Runnable then) {
+        if (!wantVosk()) { if (then != null) h.post(then); return; }
+        if (!VoskEngine.installed(this)) {
+            status("Vosk 모델이 없어서 Google로 인식해요 (설정에서 받기)");
+            if (then != null) h.postDelayed(then, 1200);
+            return;
+        }
+        final Vocab v = vocab;
+        new Thread(() -> {
+            org.vosk.Recognizer r = null;
+            try {
+                r = new org.vosk.Recognizer(VoskEngine.model(this), RATE, VoskEngine.grammar(v));
+                r.setMaxAlternatives(3);
+            } catch (Exception e) { r = null; }
+            final org.vosk.Recognizer fr = r;
+            h.post(() -> {
+                org.vosk.Recognizer old = voskRec;
+                voskRec = fr;
+                if (old != null && !pumping) old.close();
+                if (fr == null) status("Vosk를 불러오지 못해서 Google로 인식해요");
+                if (then != null) then.run();
+            });
+        }, "vosk-load").start();
+    }
+
+    private void onVosk(List<String> alts) {
+        if (!running || handled) return;
+        handled = true;
+        errCount = 0;
+        handle(alts);
+    }
 
     /* ---------- 처리 ---------- */
     private void handle(List<String> alts) {
@@ -583,6 +649,8 @@ public class VocabService extends Service implements RecognitionListener, TextTo
         queue.clear();
         if (sr != null) { try { sr.destroy(); } catch (Exception ignored) {} sr = null; }
         stopPump();
+        voskListening = false;
+        if (voskRec != null) { try { voskRec.close(); } catch (Exception ignored) {} voskRec = null; }
         if (tts != null) { try { tts.stop(); tts.shutdown(); } catch (Exception ignored) {} tts = null; }
         if (am != null) {
             try { am.unregisterAudioDeviceCallback(devCb); } catch (Exception ignored) {}
