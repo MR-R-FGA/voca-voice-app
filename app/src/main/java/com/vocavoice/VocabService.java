@@ -49,6 +49,8 @@ public class VocabService extends Service implements RecognitionListener, TextTo
         void onLevel(int raw, int boosted);
         void onInput(String name);
         void onRecent();
+        /** 주변 소음 크기 0~100, 지금 목소리로 판단했는지 */
+        void onNoise(int noise, boolean voice);
     }
 
     public static Ui ui;
@@ -296,6 +298,7 @@ public class VocabService extends Service implements RecognitionListener, TextTo
     /* ---------- 소곤소곤 모드: 직접 녹음 + 증폭 ---------- */
     static final int RATE = 16000;
     private AudioRecord rec;
+    private android.media.audiofx.NoiseSuppressor ns;
     private Thread pump;
     private volatile boolean pumping;
     private volatile OutputStream feed;
@@ -325,6 +328,10 @@ public class VocabService extends Service implements RecognitionListener, TextTo
                     .setBufferSizeInBytes(Math.max(min * 2, 8192))
                     .build();
             rec.setPreferredDevice(in);
+            if (prefs.getBoolean("separate", true) && android.media.audiofx.NoiseSuppressor.isAvailable()) {
+                try { ns = android.media.audiofx.NoiseSuppressor.create(rec.getAudioSessionId()); if (ns != null) ns.setEnabled(true); }
+                catch (Exception ignored) {}
+            }
             rec.startRecording();
             AudioDeviceInfo routed = rec.getRoutedDevice();
             AudioDeviceInfo show = routed != null ? routed : in;
@@ -342,34 +349,82 @@ public class VocabService extends Service implements RecognitionListener, TextTo
         final AudioRecord r = rec;
         pump = new Thread(() -> {
             short[] buf = new short[640];          // 40ms
+            float[] f = new float[640];
             int chunk = 0;
             byte[] out = new byte[1280];
+            Biquad hp = Biquad.highPass(RATE, 90), lp = Biquad.lowPass(RATE, 3800);  // 목소리 대역만 남김
+            double floor = 0;      // 주변 소음 크기(계속 추적)
+            int hang = 0;          // 목소리가 끝난 뒤 잠깐 더 열어 둠 (말끝 안 잘리게)
+            float gate = 1f;
             while (pumping) {
                 int n = r.read(buf, 0, buf.length);
                 if (n <= 0) continue;
                 OutputStream o = feed;
                 float g = prefs.getInt("gain", 6);
-                double sumRaw = 0;
-                for (int k = 0; k < n; k++) sumRaw += (double) buf[k] * buf[k];
-                double rmsRaw = Math.sqrt(sumRaw / n);
+                boolean sep = prefs.getBoolean("separate", true);
+                double sumRaw = 0, sumF = 0;
+                for (int k = 0; k < n; k++) {
+                    sumRaw += (double) buf[k] * buf[k];
+                    float v = buf[k];
+                    if (sep) v = lp.run(hp.run(v));
+                    f[k] = v;
+                    sumF += (double) v * v;
+                }
+                double rmsRaw = Math.sqrt(sumRaw / n), rms = Math.sqrt(sumF / n);
+
+                // 주변 소음 바닥: 조용해지면 빨리 내려가고, 커지면 천천히 올라감
+                if (floor == 0) floor = Math.max(rms, 8);
+                else if (rms < floor) floor = floor * 0.6 + rms * 0.4;
+                else floor = Math.min(floor * 1.015, 6000);
+                floor = Math.max(floor, 8);
+                double k = new double[]{1.6, 2.0, 2.8}[Math.max(0, Math.min(2, prefs.getInt("sepLevel", 1)))];
+                boolean voice = rms > floor * k;
+                if (voice) hang = 10; else if (hang > 0) hang--;
+                float target = !sep || voice || hang > 0 ? 1f : 0.12f;   // 목소리 없을 때는 주변 소리를 줄임
+                gate += (target - gate) * (target > gate ? 0.7f : 0.25f);
+
                 if (++chunk % 2 == 0 && ui != null) {   // 약 0.08초마다 화면에 표시
-                    final int lr = level(rmsRaw), lb = level(Math.min(32767, rmsRaw * g));
-                    h.post(() -> { if (ui != null) ui.onLevel(lr, lb); });
+                    final int lr = level(rmsRaw), lb = level(Math.min(32767, rms * g * gate)), ln = level(floor);
+                    final boolean vv = voice || hang > 0;
+                    h.post(() -> { if (ui != null) { ui.onLevel(lr, lb); ui.onNoise(ln, vv); } });
                 }
                 if (o == null) continue;           // 말하는 동안엔 버림
-                for (int k = 0; k < n; k++) {
-                    float v = buf[k] * g, a = Math.abs(v);
+                for (int j = 0; j < n; j++) {
+                    float v = f[j] * g * gate, a = Math.abs(v);
                     if (a > 20000f) a = 20000f + (a - 20000f) * 0.15f;   // 부드럽게 눌러서 찢어짐 방지
                     if (a > 32767f) a = 32767f;
-                    int s = (int) (v < 0 ? -a : a);
-                    out[2 * k] = (byte) s;
-                    out[2 * k + 1] = (byte) (s >> 8);
+                    int sv = (int) (v < 0 ? -a : a);
+                    out[2 * j] = (byte) sv;
+                    out[2 * j + 1] = (byte) (sv >> 8);
                 }
                 try { o.write(out, 0, n * 2); } catch (IOException e) { feed = null; }
             }
         }, "voca-pump");
         pump.start();
         return true;
+    }
+
+    /** 2차 필터 (RBJ 공식) */
+    static final class Biquad {
+        final float b0, b1, b2, a1, a2;
+        float x1, x2, y1, y2;
+        Biquad(double b0, double b1, double b2, double a0, double a1, double a2) {
+            this.b0 = (float) (b0 / a0); this.b1 = (float) (b1 / a0); this.b2 = (float) (b2 / a0);
+            this.a1 = (float) (a1 / a0); this.a2 = (float) (a2 / a0);
+        }
+        static Biquad highPass(int fs, double fc) {
+            double w = 2 * Math.PI * fc / fs, c = Math.cos(w), al = Math.sin(w) / (2 * 0.7071);
+            return new Biquad((1 + c) / 2, -(1 + c), (1 + c) / 2, 1 + al, -2 * c, 1 - al);
+        }
+        static Biquad lowPass(int fs, double fc) {
+            double w = 2 * Math.PI * fc / fs, c = Math.cos(w), al = Math.sin(w) / (2 * 0.7071);
+            return new Biquad((1 - c) / 2, 1 - c, (1 - c) / 2, 1 + al, -2 * c, 1 - al);
+        }
+        float run(float x) {
+            float y = b0 * x + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+            x2 = x1; x1 = x; y2 = y1; y1 = y;
+            return y;
+        }
     }
 
     /** 소리 크기(RMS) → 0~100 (-60dBFS = 0, 0dBFS = 100) */
@@ -389,6 +444,7 @@ public class VocabService extends Service implements RecognitionListener, TextTo
         pumping = false;
         closeFeed();
         if (pump != null) { try { pump.join(300); } catch (InterruptedException ignored) {} pump = null; }
+        if (ns != null) { try { ns.release(); } catch (Exception ignored) {} ns = null; }
         if (rec != null) { try { rec.stop(); } catch (Exception ignored) {} rec.release(); rec = null; }
         if (readPfd != null) { try { readPfd.close(); } catch (IOException ignored) {} readPfd = null; }
     }

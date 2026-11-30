@@ -42,7 +42,8 @@ public class MainActivity extends Activity implements VocabService.Ui {
     SharedPreferences prefs;
     TextView count, status, heard, q, a;
     Button mEn, mKo, start, test;
-    ProgressBar barRaw, barBoost;
+    ProgressBar barRaw, barBoost, barNoise;
+    TextView noiseLbl;
     TextView inputLbl, rawLbl, boostLbl;
     boolean wantTest;
     LinearLayout recentList;
@@ -140,6 +141,36 @@ public class MainActivity extends Activity implements VocabService.Ui {
         meter.addView(boostLbl);
         barBoost = bar(ACC);
         meter.addView(barBoost, new LinearLayout.LayoutParams(-1, dp(18)));
+        noiseLbl = text("주변 소음", 13, MUTE);
+        noiseLbl.setPadding(0, dp(6), 0, 0);
+        meter.addView(noiseLbl);
+        barNoise = bar(0xFFFF8A80);
+        meter.addView(barNoise, new LinearLayout.LayoutParams(-1, dp(18)));
+
+        CheckBox sep = new CheckBox(this);
+        sep.setText("주변 소리 걸러내기 (목소리만 남기기)");
+        sep.setTextColor(INK);
+        sep.setTextSize(15);
+        sep.setChecked(prefs.getBoolean("separate", true));
+        sep.setOnCheckedChangeListener((c, on) -> prefs.edit().putBoolean("separate", on).apply());
+        meter.addView(sep);
+        TextView sepLbl = text("", 14, INK);
+        SeekBar sepBar = new SeekBar(this);
+        sepBar.setMax(2);
+        String[] sepNames = {"약하게 (작은 목소리도 통과)", "보통", "강하게 (시끄러운 곳)"};
+        int s0 = prefs.getInt("sepLevel", 1);
+        sepBar.setProgress(s0);
+        sepLbl.setText("걸러내기 세기: " + sepNames[s0]);
+        sepBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar sb, int v, boolean u) {
+                sepLbl.setText("걸러내기 세기: " + sepNames[v]);
+                prefs.edit().putInt("sepLevel", v).apply();
+            }
+            @Override public void onStartTrackingTouch(SeekBar sb) {}
+            @Override public void onStopTrackingTouch(SeekBar sb) {}
+        });
+        meter.addView(sepLbl);
+        meter.addView(sepBar);
         meter.addView(text("말할 때 원래 소리 막대가 거의 안 움직이면 이어폰 마이크 소리가 앱에 안 들어오는 거예요. 키운 소리 막대가 끝까지 꽉 차면 증폭을 낮추세요.", 12, MUTE));
         test = button("🎤 이어폰 마이크 테스트", BTN, INK);
         test.setOnClickListener(v -> {
@@ -376,9 +407,16 @@ public class MainActivity extends Activity implements VocabService.Ui {
             barRaw.setProgress(raw);
             barBoost.setProgress(Math.max(0, boosted));
             rawLbl.setText("원래 소리 " + raw);
-            boostLbl.setText(boosted < 0 ? "키운 소리 (소곤소곤 모드 꺼짐)" : "키운 소리 " + boosted + (boosted >= 98 ? "  ⚠ 너무 큼" : ""));
+            boostLbl.setText(boosted < 0 ? "인식기에 가는 소리 (소곤소곤 모드 꺼짐)" : "인식기에 가는 소리 " + boosted + (boosted >= 98 ? "  ⚠ 너무 큼" : ""));
         });
     }
+    @Override public void onNoise(int noise, boolean voice) {
+        runOnUiThread(() -> {
+            barNoise.setProgress(noise);
+            noiseLbl.setText("주변 소음 " + noise + (voice ? "   🗣 목소리 감지" : "   … 조용 / 주변 소리"));
+        });
+    }
+
     @Override public void onRecent() {
         runOnUiThread(() -> {
             learnCount.setText("기억한 발음 " + Learn.size(this) + "개 · 최근 들은 말");
