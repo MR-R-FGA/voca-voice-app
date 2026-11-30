@@ -45,6 +45,9 @@ public class VocabService extends Service implements RecognitionListener, TextTo
         void onHeard(String s);
         void onCard(String q, String a);
         void onRunning(boolean running);
+        /** 마이크 소리 크기 0~100. raw=원래 소리, boosted=키운 소리(-1이면 없음) */
+        void onLevel(int raw, int boosted);
+        void onInput(String name);
     }
 
     public static Ui ui;
@@ -54,6 +57,9 @@ public class VocabService extends Service implements RecognitionListener, TextTo
     static final String CH = "voca";
     static final String ACTION_STOP = "com.vocavoice.STOP";
     static final String ACTION_RELOAD = "com.vocavoice.RELOAD";
+    static final String ACTION_TEST = "com.vocavoice.TEST";
+    public static boolean testMode;
+    public static String inputName = "";
 
     private final Handler h = new Handler(Looper.getMainLooper());
     private AudioManager am;
@@ -80,6 +86,7 @@ public class VocabService extends Service implements RecognitionListener, TextTo
         if (ACTION_STOP.equals(act)) { stopAll("멈춤"); return START_NOT_STICKY; }
         if (ACTION_RELOAD.equals(act)) { vocab = Vocab.load(this); return START_NOT_STICKY; }
         if (running) return START_NOT_STICKY;
+        testMode = ACTION_TEST.equals(act);
 
         createChannel();
         startForeground(1, notif("시작하는 중"), ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE);
@@ -103,6 +110,14 @@ public class VocabService extends Service implements RecognitionListener, TextTo
         running = true;
         if (ui != null) ui.onRunning(true);
         status("이어폰 연결 중…");
+        if (testMode) {   // 마이크 테스트: 인식·말하기 없이 소리 크기만 보여줌
+            h.postDelayed(() -> {
+                if (!running) return;
+                if (startPump()) status("마이크 테스트 중 — 이어폰에 대고 말해 보세요");
+                else stopAll("이어폰 마이크를 열지 못했어요");
+            }, 700);
+            return START_NOT_STICKY;
+        }
         tts = new TextToSpeech(this, this);
         return START_NOT_STICKY;
     }
@@ -234,7 +249,15 @@ public class VocabService extends Service implements RecognitionListener, TextTo
 
     @Override public void onReadyForSpeech(Bundle p) { ready = true; if (sessionBoost) boostFails = 0; }
     @Override public void onBeginningOfSpeech() {}
-    @Override public void onRmsChanged(float v) {}
+    private long lastRms;
+    @Override public void onRmsChanged(float v) {
+        // 일반 모드에서는 인식기가 알려주는 소리 크기(대략 -2~10dB)를 표시
+        if (sessionBoost || ui == null) return;
+        long now = System.currentTimeMillis();
+        if (now - lastRms < 80) return;
+        lastRms = now;
+        ui.onLevel(Math.max(0, Math.min(100, Math.round((v + 2f) / 12f * 100f))), -1);
+    }
     @Override public void onBufferReceived(byte[] b) {}
     @Override public void onEndOfSpeech() {}
     /* 빠른 반응: 중간 결과가 단어장 단어와 정확히 맞고 잠깐(0.45초) 그대로면
@@ -302,6 +325,13 @@ public class VocabService extends Service implements RecognitionListener, TextTo
                     .build();
             rec.setPreferredDevice(in);
             rec.startRecording();
+            AudioDeviceInfo routed = rec.getRoutedDevice();
+            AudioDeviceInfo show = routed != null ? routed : in;
+            String kind = show.getType() == AudioDeviceInfo.TYPE_BLE_HEADSET ? "LE 오디오" :
+                    show.getType() == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ? "블루투스 통화(SCO)" :
+                    show.getType() == AudioDeviceInfo.TYPE_BUILTIN_MIC ? "⚠ 폰 내장 마이크" : "기타(" + show.getType() + ")";
+            inputName = show.getProductName() + " · " + kind + (routed != null ? "" : " (연결 확인 중)");
+            if (ui != null) h.post(() -> { if (ui != null) ui.onInput(inputName); });
         } catch (Exception e) {
             if (rec != null) { try { rec.release(); } catch (Exception ignored) {} }
             rec = null;
@@ -311,13 +341,21 @@ public class VocabService extends Service implements RecognitionListener, TextTo
         final AudioRecord r = rec;
         pump = new Thread(() -> {
             short[] buf = new short[640];          // 40ms
+            int chunk = 0;
             byte[] out = new byte[1280];
             while (pumping) {
                 int n = r.read(buf, 0, buf.length);
                 if (n <= 0) continue;
                 OutputStream o = feed;
-                if (o == null) continue;           // 말하는 동안엔 버림
                 float g = prefs.getInt("gain", 6);
+                double sumRaw = 0;
+                for (int k = 0; k < n; k++) sumRaw += (double) buf[k] * buf[k];
+                double rmsRaw = Math.sqrt(sumRaw / n);
+                if (++chunk % 2 == 0 && ui != null) {   // 약 0.08초마다 화면에 표시
+                    final int lr = level(rmsRaw), lb = level(Math.min(32767, rmsRaw * g));
+                    h.post(() -> { if (ui != null) ui.onLevel(lr, lb); });
+                }
+                if (o == null) continue;           // 말하는 동안엔 버림
                 for (int k = 0; k < n; k++) {
                     float v = buf[k] * g, a = Math.abs(v);
                     if (a > 20000f) a = 20000f + (a - 20000f) * 0.15f;   // 부드럽게 눌러서 찢어짐 방지
@@ -331,6 +369,13 @@ public class VocabService extends Service implements RecognitionListener, TextTo
         }, "voca-pump");
         pump.start();
         return true;
+    }
+
+    /** 소리 크기(RMS) → 0~100 (-60dBFS = 0, 0dBFS = 100) */
+    static int level(double rms) {
+        if (rms < 1) return 0;
+        double db = 20 * Math.log10(rms / 32767.0);
+        return (int) Math.max(0, Math.min(100, Math.round((db + 60) / 60 * 100)));
     }
 
     private void closeFeed() {
@@ -420,7 +465,8 @@ public class VocabService extends Service implements RecognitionListener, TextTo
         }
         if (wl != null && wl.isHeld()) wl.release();
         lastStatus = msg;
-        if (ui != null) { ui.onStatus(msg); ui.onRunning(false); }
+        testMode = false;
+        if (ui != null) { ui.onStatus(msg); ui.onRunning(false); ui.onLevel(0, -1); }
         stopForeground(STOP_FOREGROUND_REMOVE);
         stopSelf();
     }

@@ -17,6 +17,8 @@ import android.view.View;
 import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.LinearLayout;
+import android.widget.ProgressBar;
+import android.content.res.ColorStateList;
 import android.widget.ScrollView;
 import android.widget.SeekBar;
 import android.widget.TextView;
@@ -31,7 +33,10 @@ public class MainActivity extends Activity implements VocabService.Ui {
 
     SharedPreferences prefs;
     TextView count, status, heard, q, a;
-    Button mEn, mKo, start;
+    Button mEn, mKo, start, test;
+    ProgressBar barRaw, barBoost;
+    TextView inputLbl, rawLbl, boostLbl;
+    boolean wantTest;
 
     @Override
     protected void onCreate(Bundle b) {
@@ -107,6 +112,39 @@ public class MainActivity extends Activity implements VocabService.Ui {
         heard = text("", 14, MUTE);
         heard.setGravity(Gravity.CENTER);
         col.addView(heard);
+
+        // 마이크 소리 막대
+        LinearLayout meter = box();
+        TextView mt = text("이어폰 마이크 소리", 15, INK);
+        mt.setTypeface(Typeface.DEFAULT_BOLD);
+        meter.addView(mt);
+        inputLbl = text(VocabService.inputName.isEmpty() ? "입력 장치: 시작하면 표시돼요" : "입력 장치: " + VocabService.inputName, 13, MUTE);
+        meter.addView(inputLbl);
+        rawLbl = text("원래 소리", 13, MUTE);
+        rawLbl.setPadding(0, dp(8), 0, 0);
+        meter.addView(rawLbl);
+        barRaw = bar(OK);
+        meter.addView(barRaw, new LinearLayout.LayoutParams(-1, dp(18)));
+        boostLbl = text("키운 소리 (소곤소곤 모드)", 13, MUTE);
+        boostLbl.setPadding(0, dp(6), 0, 0);
+        meter.addView(boostLbl);
+        barBoost = bar(ACC);
+        meter.addView(barBoost, new LinearLayout.LayoutParams(-1, dp(18)));
+        meter.addView(text("말할 때 원래 소리 막대가 거의 안 움직이면 이어폰 마이크 소리가 앱에 안 들어오는 거예요. 키운 소리 막대가 끝까지 꽉 차면 증폭을 낮추세요.", 12, MUTE));
+        test = button("🎤 이어폰 마이크 테스트", BTN, INK);
+        test.setOnClickListener(v -> {
+            if (VocabService.running) {
+                if (VocabService.testMode) startService(new Intent(this, VocabService.class).setAction(VocabService.ACTION_STOP));
+                else onStatus("듣기를 멈춘 뒤에 테스트할 수 있어요");
+                return;
+            }
+            wantTest = true;
+            launch();
+        });
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(-1, dp(48));
+        tlp.topMargin = dp(8);
+        meter.addView(test, tlp);
+        col.addView(meter);
 
         // 카드
         LinearLayout box3 = box();
@@ -220,10 +258,21 @@ public class MainActivity extends Activity implements VocabService.Ui {
             startService(new Intent(this, VocabService.class).setAction(VocabService.ACTION_STOP));
             return;
         }
+        wantTest = false;
+        launch();
+    }
+
+    void launch() {
         String[] need = {Manifest.permission.RECORD_AUDIO, Manifest.permission.BLUETOOTH_CONNECT, Manifest.permission.POST_NOTIFICATIONS};
         for (String s : need)
             if (checkSelfPermission(s) != PackageManager.PERMISSION_GRANTED) { requestPermissions(need, REQ_PERM); return; }
-        startForegroundService(new Intent(this, VocabService.class));
+        startSvc();
+    }
+
+    void startSvc() {
+        Intent i = new Intent(this, VocabService.class);
+        if (wantTest) i.setAction(VocabService.ACTION_TEST);
+        startForegroundService(i);
     }
 
     @Override
@@ -237,7 +286,7 @@ public class MainActivity extends Activity implements VocabService.Ui {
             onStatus("‘근처 기기’ 권한을 허용해야 이어폰을 쓸 수 있어요");
             return;
         }
-        startForegroundService(new Intent(this, VocabService.class));
+        startSvc();
     }
 
     /* ---------- CSV ---------- */
@@ -289,9 +338,19 @@ public class MainActivity extends Activity implements VocabService.Ui {
     }
     @Override public void onHeard(String s) { runOnUiThread(() -> heard.setText(s)); }
     @Override public void onCard(String qq, String aa) { runOnUiThread(() -> { q.setText(qq); a.setText(aa); }); }
+    @Override public void onLevel(int raw, int boosted) {
+        runOnUiThread(() -> {
+            barRaw.setProgress(raw);
+            barBoost.setProgress(Math.max(0, boosted));
+            rawLbl.setText("원래 소리 " + raw);
+            boostLbl.setText(boosted < 0 ? "키운 소리 (소곤소곤 모드 꺼짐)" : "키운 소리 " + boosted + (boosted >= 98 ? "  ⚠ 너무 큼" : ""));
+        });
+    }
+    @Override public void onInput(String name) { runOnUiThread(() -> inputLbl.setText("입력 장치: " + name)); }
     @Override public void onRunning(boolean r) {
         runOnUiThread(() -> {
-            start.setText(r ? "듣는 중\n탭: 멈춤" : "탭해서\n시작");
+            test.setText(r && VocabService.testMode ? "■ 테스트 멈추기" : "🎤 이어폰 마이크 테스트");
+            start.setText(r && !VocabService.testMode ? "듣는 중\n탭: 멈춤" : r ? "테스트 중\n탭: 멈춤" : "탭해서\n시작");
             GradientDrawable d = new GradientDrawable();
             d.setShape(GradientDrawable.OVAL);
             d.setColor(r ? OK : ACC);
@@ -301,6 +360,14 @@ public class MainActivity extends Activity implements VocabService.Ui {
     }
 
     /* ---------- 작은 도우미 ---------- */
+    ProgressBar bar(int color) {
+        ProgressBar b = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        b.setMax(100);
+        b.setProgressTintList(ColorStateList.valueOf(color));
+        b.setProgressBackgroundTintList(ColorStateList.valueOf(BTN));
+        return b;
+    }
+
     int dp(int v) { return Math.round(v * getResources().getDisplayMetrics().density); }
 
     TextView text(String s, int sp, int color) {
