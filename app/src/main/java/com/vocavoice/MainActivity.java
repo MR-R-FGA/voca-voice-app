@@ -1,0 +1,302 @@
+package com.vocavoice;
+
+import android.Manifest;
+import android.app.Activity;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
+import android.os.Bundle;
+import android.provider.OpenableColumns;
+import android.database.Cursor;
+import android.view.Gravity;
+import android.view.View;
+import android.widget.Button;
+import android.widget.CheckBox;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.SeekBar;
+import android.widget.TextView;
+
+import java.io.File;
+import java.io.FileOutputStream;
+
+public class MainActivity extends Activity implements VocabService.Ui {
+
+    static final int BG = 0xFF14213D, CARD = 0xFF1D2D52, INK = 0xFFF5F7FB, MUTE = 0xFFA8B3CF, ACC = 0xFFFCCA46, OK = 0xFF7BD389, BTN = 0xFF2A3D6B;
+    static final int REQ_PERM = 1, REQ_CSV = 2;
+
+    SharedPreferences prefs;
+    TextView count, status, heard, q, a;
+    Button mEn, mKo, start;
+
+    @Override
+    protected void onCreate(Bundle b) {
+        super.onCreate(b);
+        prefs = getSharedPreferences("voca", 0);
+        getWindow().setStatusBarColor(BG);
+        getWindow().setNavigationBarColor(BG);
+
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        int p = dp(16);
+        col.setPadding(p, dp(24), p, dp(40));
+        col.setBackgroundColor(BG);
+
+        TextView title = text("보이스 단어장", 26, INK);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        col.addView(title);
+        col.addView(text("블루투스 이어폰으로만 듣고 말합니다 · 화면을 꺼도 계속 돼요", 14, MUTE));
+
+        // 단어장
+        LinearLayout box1 = box();
+        count = text("", 15, INK);
+        box1.addView(count);
+        LinearLayout row = new LinearLayout(this);
+        row.setPadding(0, dp(8), 0, 0);
+        Button load = button("📂 CSV 불러오기", BTN, INK);
+        load.setOnClickListener(v -> {
+            Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            i.addCategory(Intent.CATEGORY_OPENABLE);
+            i.setType("*/*");
+            i.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{"text/csv", "text/comma-separated-values", "text/plain", "application/vnd.ms-excel", "application/octet-stream"});
+            startActivityForResult(i, REQ_CSV);
+        });
+        Button reset = button("기본 단어장", BTN, INK);
+        reset.setOnClickListener(v -> {
+            new File(getFilesDir(), Vocab.USER_FILE).delete();
+            reloadVocab();
+        });
+        row.addView(load, weight());
+        row.addView(space(8));
+        row.addView(reset, weight());
+        box1.addView(row);
+        col.addView(box1);
+
+        // 모드
+        LinearLayout seg = new LinearLayout(this);
+        mEn = button("영어 → 뜻", BTN, INK);
+        mKo = button("뜻 → 영어", BTN, INK);
+        mEn.setOnClickListener(v -> setMode("en"));
+        mKo.setOnClickListener(v -> setMode("ko"));
+        seg.addView(mEn, weight());
+        seg.addView(space(8));
+        seg.addView(mKo, weight());
+        LinearLayout box2 = box();
+        box2.addView(seg);
+        col.addView(box2);
+
+        // 시작 버튼
+        start = new Button(this);
+        start.setTextSize(20);
+        start.setTypeface(Typeface.DEFAULT_BOLD);
+        start.setAllCaps(false);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(180), dp(180));
+        lp.gravity = Gravity.CENTER_HORIZONTAL;
+        lp.topMargin = dp(8);
+        col.addView(start, lp);
+        start.setOnClickListener(v -> toggle());
+
+        status = text("준비", 15, MUTE);
+        status.setGravity(Gravity.CENTER);
+        status.setPadding(0, dp(8), 0, 0);
+        col.addView(status);
+        heard = text("", 14, MUTE);
+        heard.setGravity(Gravity.CENTER);
+        col.addView(heard);
+
+        // 카드
+        LinearLayout box3 = box();
+        q = text("—", 28, INK);
+        q.setTypeface(Typeface.DEFAULT_BOLD);
+        a = text("", 20, ACC);
+        box3.addView(q);
+        box3.addView(a);
+        col.addView(box3);
+
+        // 설정
+        LinearLayout box4 = box();
+        CheckBox echo = new CheckBox(this);
+        echo.setText("질문 단어도 같이 읽기");
+        echo.setTextColor(INK);
+        echo.setTextSize(15);
+        echo.setChecked(prefs.getBoolean("echo", false));
+        echo.setOnCheckedChangeListener((c, on) -> prefs.edit().putBoolean("echo", on).apply());
+        box4.addView(echo);
+        TextView rateLbl = text("", 15, INK);
+        SeekBar rate = new SeekBar(this);
+        rate.setMax(8); // 0.6 ~ 1.4
+        float r0 = prefs.getFloat("rate", 1.0f);
+        rate.setProgress(Math.round((r0 - 0.6f) * 10));
+        rateLbl.setText(String.format("말하기 속도 %.1f", r0));
+        rate.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar s, int v, boolean u) {
+                float r = 0.6f + v / 10f;
+                rateLbl.setText(String.format("말하기 속도 %.1f", r));
+                prefs.edit().putFloat("rate", r).apply();
+            }
+            @Override public void onStartTrackingTouch(SeekBar s) {}
+            @Override public void onStopTrackingTouch(SeekBar s) {}
+        });
+        box4.addView(rateLbl);
+        box4.addView(rate);
+        box4.addView(text("“모드 바꿔” / “switch” 라고 말하면 방향이 바뀌고, “그만” / “stop” 이면 멈춥니다. 시작한 뒤에는 화면을 꺼도 됩니다. 이어폰 연결이 끊기면 즉시 멈춰요.", 13, MUTE));
+        col.addView(box4);
+
+        ScrollView sv = new ScrollView(this);
+        sv.setBackgroundColor(BG);
+        sv.addView(col);
+        setContentView(sv);
+
+        reloadVocab();
+        setMode(prefs.getString("mode", "en"));
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        VocabService.ui = this;
+        onRunning(VocabService.running);
+        onStatus(VocabService.lastStatus);
+        setMode(prefs.getString("mode", "en"));
+    }
+
+    @Override protected void onPause() {
+        super.onPause();
+        VocabService.ui = null;
+    }
+
+    /* ---------- 시작/정지 ---------- */
+    void toggle() {
+        if (VocabService.running) {
+            startService(new Intent(this, VocabService.class).setAction(VocabService.ACTION_STOP));
+            return;
+        }
+        String[] need = {Manifest.permission.RECORD_AUDIO, Manifest.permission.BLUETOOTH_CONNECT, Manifest.permission.POST_NOTIFICATIONS};
+        for (String s : need)
+            if (checkSelfPermission(s) != PackageManager.PERMISSION_GRANTED) { requestPermissions(need, REQ_PERM); return; }
+        startForegroundService(new Intent(this, VocabService.class));
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int req, String[] perms, int[] res) {
+        if (req != REQ_PERM) return;
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            onStatus("마이크 권한을 허용해야 쓸 수 있어요");
+            return;
+        }
+        if (checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
+            onStatus("‘근처 기기’ 권한을 허용해야 이어폰을 쓸 수 있어요");
+            return;
+        }
+        startForegroundService(new Intent(this, VocabService.class));
+    }
+
+    /* ---------- CSV ---------- */
+    @Override
+    protected void onActivityResult(int req, int res, Intent data) {
+        super.onActivityResult(req, res, data);
+        if (req != REQ_CSV || res != RESULT_OK || data == null || data.getData() == null) return;
+        Uri uri = data.getData();
+        try {
+            byte[] bytes = Vocab.readAll(getContentResolver().openInputStream(uri));
+            Vocab v = Vocab.fromCsv(Vocab.decode(bytes));
+            if (v.words.isEmpty()) { onStatus("읽을 수 있는 단어가 없어요 (첫 칸 영어, 둘째 칸 뜻)"); return; }
+            try (FileOutputStream o = new FileOutputStream(new File(getFilesDir(), Vocab.USER_FILE))) { o.write(bytes); }
+            prefs.edit().putString("csvName", fileName(uri)).apply();
+            reloadVocab();
+        } catch (Exception e) {
+            onStatus("파일을 읽지 못했어요");
+        }
+    }
+
+    String fileName(Uri uri) {
+        try (Cursor c = getContentResolver().query(uri, null, null, null, null)) {
+            if (c != null && c.moveToFirst()) {
+                int i = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                if (i >= 0) return c.getString(i);
+            }
+        } catch (Exception ignored) {}
+        return "내 단어장";
+    }
+
+    void reloadVocab() {
+        Vocab v = Vocab.load(this);
+        count.setText(v.name + " · 단어 " + v.words.size() + "개");
+        if (VocabService.running) startService(new Intent(this, VocabService.class).setAction(VocabService.ACTION_RELOAD));
+    }
+
+    void setMode(String m) {
+        prefs.edit().putString("mode", m).apply();
+        style(mEn, "en".equals(m) ? ACC : BTN, "en".equals(m) ? BG : INK);
+        style(mKo, "ko".equals(m) ? ACC : BTN, "ko".equals(m) ? BG : INK);
+    }
+
+    /* ---------- 서비스 → 화면 ---------- */
+    @Override public void onStatus(String s) {
+        runOnUiThread(() -> {
+            status.setText(s);
+            if ("모드 변경".equals(s)) setMode(prefs.getString("mode", "en"));
+        });
+    }
+    @Override public void onHeard(String s) { runOnUiThread(() -> heard.setText(s)); }
+    @Override public void onCard(String qq, String aa) { runOnUiThread(() -> { q.setText(qq); a.setText(aa); }); }
+    @Override public void onRunning(boolean r) {
+        runOnUiThread(() -> {
+            start.setText(r ? "듣는 중\n탭: 멈춤" : "탭해서\n시작");
+            GradientDrawable d = new GradientDrawable();
+            d.setShape(GradientDrawable.OVAL);
+            d.setColor(r ? OK : ACC);
+            start.setBackground(d);
+            start.setTextColor(BG);
+        });
+    }
+
+    /* ---------- 작은 도우미 ---------- */
+    int dp(int v) { return Math.round(v * getResources().getDisplayMetrics().density); }
+
+    TextView text(String s, int sp, int color) {
+        TextView t = new TextView(this);
+        t.setText(s);
+        t.setTextSize(sp);
+        t.setTextColor(color);
+        return t;
+    }
+
+    Button button(String s, int bg, int fg) {
+        Button b = new Button(this);
+        b.setText(s);
+        b.setAllCaps(false);
+        b.setTextSize(15);
+        style(b, bg, fg);
+        return b;
+    }
+
+    void style(Button b, int bg, int fg) {
+        GradientDrawable d = new GradientDrawable();
+        d.setCornerRadius(dp(12));
+        d.setColor(bg);
+        b.setBackground(d);
+        b.setTextColor(fg);
+    }
+
+    LinearLayout box() {
+        LinearLayout l = new LinearLayout(this);
+        l.setOrientation(LinearLayout.VERTICAL);
+        l.setPadding(dp(16), dp(14), dp(16), dp(14));
+        GradientDrawable d = new GradientDrawable();
+        d.setCornerRadius(dp(16));
+        d.setColor(CARD);
+        l.setBackground(d);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+        lp.topMargin = dp(14);
+        l.setLayoutParams(lp);
+        return l;
+    }
+
+    LinearLayout.LayoutParams weight() { return new LinearLayout.LayoutParams(0, dp(48), 1f); }
+
+    View space(int w) { View v = new View(this); v.setLayoutParams(new LinearLayout.LayoutParams(dp(w), 1)); return v; }
+}

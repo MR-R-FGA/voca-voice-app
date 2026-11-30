@@ -1,0 +1,300 @@
+package com.vocavoice;
+
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.app.Service;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.pm.ServiceInfo;
+import android.media.AudioAttributes;
+import android.media.AudioDeviceCallback;
+import android.media.AudioDeviceInfo;
+import android.media.AudioManager;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.IBinder;
+import android.os.Looper;
+import android.os.PowerManager;
+import android.speech.RecognitionListener;
+import android.speech.RecognizerIntent;
+import android.speech.SpeechRecognizer;
+import android.speech.tts.TextToSpeech;
+import android.speech.tts.UtteranceProgressListener;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+
+/**
+ * 블루투스 이어폰을 통화용 장치로 고정한 뒤
+ * 듣기(SpeechRecognizer) → 찾기 → 말하기(TTS) 를 반복한다.
+ * 포그라운드 서비스라 화면이 꺼져도 계속 돈다.
+ */
+public class VocabService extends Service implements RecognitionListener, TextToSpeech.OnInitListener {
+
+    public interface Ui {
+        void onStatus(String s);
+        void onHeard(String s);
+        void onCard(String q, String a);
+        void onRunning(boolean running);
+    }
+
+    public static Ui ui;
+    public static boolean running;
+    public static String lastStatus = "준비";
+
+    static final String CH = "voca";
+    static final String ACTION_STOP = "com.vocavoice.STOP";
+    static final String ACTION_RELOAD = "com.vocavoice.RELOAD";
+
+    private final Handler h = new Handler(Looper.getMainLooper());
+    private AudioManager am;
+    private SpeechRecognizer sr;
+    private TextToSpeech tts;
+    private PowerManager.WakeLock wl;
+    private Vocab vocab;
+    private SharedPreferences prefs;
+    private final List<String[]> queue = new ArrayList<>(); // {text, lang}
+    private int utt = 0;
+    private int errCount = 0;
+
+    private final AudioDeviceCallback devCb = new AudioDeviceCallback() {
+        @Override public void onAudioDevicesRemoved(AudioDeviceInfo[] removed) {
+            if (running && findBt() == null) stopAll("이어폰 연결이 끊겨서 멈췄어요");
+        }
+    };
+
+    @Override public IBinder onBind(Intent i) { return null; }
+
+    @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        String act = intent != null ? intent.getAction() : null;
+        if (ACTION_STOP.equals(act)) { stopAll("멈춤"); return START_NOT_STICKY; }
+        if (ACTION_RELOAD.equals(act)) { vocab = Vocab.load(this); return START_NOT_STICKY; }
+        if (running) return START_NOT_STICKY;
+
+        createChannel();
+        startForeground(1, notif("시작하는 중"), ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE);
+
+        am = getSystemService(AudioManager.class);
+        prefs = getSharedPreferences("voca", 0);
+        vocab = Vocab.load(this);
+
+        AudioDeviceInfo bt = findBt();
+        if (bt == null) { stopAll("블루투스 이어폰을 연결해 주세요"); return START_NOT_STICKY; }
+
+        // 입력·출력을 모두 이어폰(통화용 블루투스)으로 고정
+        am.setMode(AudioManager.MODE_IN_COMMUNICATION);
+        if (!am.setCommunicationDevice(bt)) { stopAll("이어폰 마이크로 전환하지 못했어요"); return START_NOT_STICKY; }
+        am.registerAudioDeviceCallback(devCb, h);
+
+        PowerManager pm = getSystemService(PowerManager.class);
+        wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "voca:listen");
+        wl.acquire(4 * 60 * 60 * 1000L);
+
+        running = true;
+        if (ui != null) ui.onRunning(true);
+        status("이어폰 연결 중…");
+        tts = new TextToSpeech(this, this);
+        return START_NOT_STICKY;
+    }
+
+    @Override
+    public void onInit(int st) {
+        if (!running) return;
+        if (st != TextToSpeech.SUCCESS) { stopAll("음성 출력(TTS)을 쓸 수 없어요"); return; }
+        tts.setAudioAttributes(new AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build());
+        tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
+            @Override public void onStart(String id) {}
+            @Override public void onDone(String id) { h.post(VocabService.this::speakNext); }
+            @Override public void onError(String id) { h.post(VocabService.this::speakNext); }
+        });
+        h.postDelayed(this::listen, 1200); // 블루투스 통화 연결이 자리잡을 시간
+    }
+
+    /* ---------- 이어폰 ---------- */
+    private AudioDeviceInfo findBt() {
+        if (am == null) am = getSystemService(AudioManager.class);
+        for (AudioDeviceInfo d : am.getAvailableCommunicationDevices()) {
+            int t = d.getType();
+            if (t == AudioDeviceInfo.TYPE_BLUETOOTH_SCO || t == AudioDeviceInfo.TYPE_BLE_HEADSET) return d;
+        }
+        return null;
+    }
+
+    private boolean btOk() {
+        AudioDeviceInfo cur = am.getCommunicationDevice();
+        if (cur != null) {
+            int t = cur.getType();
+            if (t == AudioDeviceInfo.TYPE_BLUETOOTH_SCO || t == AudioDeviceInfo.TYPE_BLE_HEADSET) return true;
+        }
+        AudioDeviceInfo bt = findBt();   // 잠깐 풀렸으면 다시 고정
+        return bt != null && am.setCommunicationDevice(bt);
+    }
+
+    /* ---------- 듣기 ---------- */
+    private boolean modeEn() { return !"ko".equals(prefs.getString("mode", "en")); }
+
+    private void listen() {
+        if (!running) return;
+        if (!btOk()) { stopAll("블루투스 이어폰이 없어서 멈췄어요"); return; }
+        if (sr == null) {
+            sr = SpeechRecognizer.createSpeechRecognizer(this);
+            sr.setRecognitionListener(this);
+        }
+        Intent i = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+        i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+        String lang = modeEn() ? "en-US" : "ko-KR";
+        i.putExtra(RecognizerIntent.EXTRA_LANGUAGE, lang);
+        i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, lang);
+        i.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5);
+        i.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false);
+        i.putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, getPackageName());
+        status(modeEn() ? "영어 단어를 말하세요" : "뜻을 한국어로 말하세요");
+        try { sr.startListening(i); } catch (Exception e) { resetRecognizer(800); }
+    }
+
+    private void resetRecognizer(long delay) {
+        if (sr != null) { try { sr.destroy(); } catch (Exception ignored) {} sr = null; }
+        h.postDelayed(this::listen, delay);
+    }
+
+    @Override public void onResults(Bundle b) {
+        errCount = 0;
+        ArrayList<String> list = b.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
+        if (list == null || list.isEmpty()) { h.postDelayed(this::listen, 200); return; }
+        handle(list);
+    }
+
+    @Override public void onError(int e) {
+        if (!running) return;
+        switch (e) {
+            case SpeechRecognizer.ERROR_NO_MATCH:
+            case SpeechRecognizer.ERROR_SPEECH_TIMEOUT:
+                h.postDelayed(this::listen, 150);
+                break;
+            case SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS:
+                stopAll("마이크 권한이 없어요");
+                break;
+            default:
+                if (++errCount > 8) { stopAll("음성 인식 오류가 계속돼서 멈췄어요 (코드 " + e + ")"); return; }
+                status("다시 연결 중… (코드 " + e + ")");
+                resetRecognizer(1000);
+        }
+    }
+
+    @Override public void onReadyForSpeech(Bundle p) {}
+    @Override public void onBeginningOfSpeech() {}
+    @Override public void onRmsChanged(float v) {}
+    @Override public void onBufferReceived(byte[] b) {}
+    @Override public void onEndOfSpeech() {}
+    @Override public void onPartialResults(Bundle b) {}
+    @Override public void onEvent(int t, Bundle b) {}
+
+    /* ---------- 처리 ---------- */
+    private void handle(List<String> alts) {
+        String said = alts.get(0).trim();
+        if (ui != null) ui.onHeard("들은 말: “" + said + "”" + (alts.size() > 1 ? "  (다른 후보: " + String.join(" / ", alts.subList(1, Math.min(4, alts.size()))) + ")" : ""));
+        String cmd = said.replaceAll("\\s", "").toLowerCase(Locale.ROOT);
+
+        queue.clear();
+        if (cmd.matches("그만|멈춰|stop|quit")) {
+            say(modeEn() ? "Stopped" : "멈출게요", modeEn() ? "en" : "ko");
+            queue.add(new String[]{"#STOP", ""});
+            speakNext();
+            return;
+        }
+        if (cmd.matches("모드바꿔|바꿔|switch|change|changemode|switchmode")) {
+            prefs.edit().putString("mode", modeEn() ? "ko" : "en").apply();
+            if (ui != null) ui.onStatus("모드 변경");
+            say(modeEn() ? "영어에서 뜻으로" : "뜻에서 영어로", "ko");
+            speakNext();
+            return;
+        }
+
+        boolean en = modeEn();
+        Vocab.Result r = en ? vocab.findEn(alts) : vocab.findKo(alts);
+        boolean echo = prefs.getBoolean("echo", false);
+        if (r.hits.isEmpty()) {
+            if (ui != null) ui.onCard(said, "단어장에 없음");
+            say("단어장에 없어요", "ko");
+        } else if (en) {
+            Vocab.Word w = r.hits.get(0);
+            if (ui != null) ui.onCard(w.en + (r.guess ? " ?" : ""), w.ko());
+            if (r.guess) { say("혹시", "ko"); say(w.en, "en"); }
+            else if (echo) say(w.en, "en");
+            say(w.ko(), "ko");
+        } else {
+            List<String> ens = new ArrayList<>();
+            for (Vocab.Word w : r.hits) ens.add(w.en);
+            if (ui != null) ui.onCard(r.hits.size() == 1 ? r.hits.get(0).ko() : said, String.join(", ", ens));
+            if (echo) say(said, "ko");
+            for (String s : ens) say(s, "en");
+        }
+        status("답하는 중");
+        speakNext();
+    }
+
+    /* ---------- 말하기 (이어폰 있을 때만) ---------- */
+    private void say(String t, String lang) { queue.add(new String[]{t, lang}); }
+
+    private void speakNext() {
+        if (!running) return;
+        if (queue.isEmpty()) { h.postDelayed(this::listen, 300); return; }
+        String[] p = queue.remove(0);
+        if ("#STOP".equals(p[0])) { stopAll("멈춤"); return; }
+        if (!btOk()) { stopAll("블루투스 이어폰이 없어서 멈췄어요"); return; }
+        tts.setLanguage("en".equals(p[1]) ? Locale.US : Locale.KOREAN);
+        tts.setSpeechRate(prefs.getFloat("rate", 1.0f));
+        tts.speak(p[0], TextToSpeech.QUEUE_FLUSH, null, "u" + (++utt));
+    }
+
+    /* ---------- 정리 ---------- */
+    private void stopAll(String msg) {
+        running = false;
+        h.removeCallbacksAndMessages(null);
+        queue.clear();
+        if (sr != null) { try { sr.destroy(); } catch (Exception ignored) {} sr = null; }
+        if (tts != null) { try { tts.stop(); tts.shutdown(); } catch (Exception ignored) {} tts = null; }
+        if (am != null) {
+            try { am.unregisterAudioDeviceCallback(devCb); } catch (Exception ignored) {}
+            am.clearCommunicationDevice();
+            am.setMode(AudioManager.MODE_NORMAL);
+        }
+        if (wl != null && wl.isHeld()) wl.release();
+        lastStatus = msg;
+        if (ui != null) { ui.onStatus(msg); ui.onRunning(false); }
+        stopForeground(STOP_FOREGROUND_REMOVE);
+        stopSelf();
+    }
+
+    @Override public void onDestroy() { if (running) stopAll("멈춤"); super.onDestroy(); }
+
+    private void status(String s) {
+        lastStatus = s;
+        if (ui != null) ui.onStatus(s);
+        if (running) getSystemService(NotificationManager.class).notify(1, notif(s));
+    }
+
+    private void createChannel() {
+        NotificationChannel c = new NotificationChannel(CH, "보이스 단어장", NotificationManager.IMPORTANCE_LOW);
+        getSystemService(NotificationManager.class).createNotificationChannel(c);
+    }
+
+    private Notification notif(String text) {
+        PendingIntent open = PendingIntent.getActivity(this, 0, new Intent(this, MainActivity.class), PendingIntent.FLAG_IMMUTABLE);
+        PendingIntent stop = PendingIntent.getService(this, 1, new Intent(this, VocabService.class).setAction(ACTION_STOP), PendingIntent.FLAG_IMMUTABLE);
+        return new Notification.Builder(this, CH)
+                .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                .setContentTitle("보이스 단어장")
+                .setContentText(text)
+                .setContentIntent(open)
+                .setOngoing(true)
+                .addAction(new Notification.Action.Builder(null, "정지", stop).build())
+                .build();
+    }
+}
