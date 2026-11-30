@@ -143,6 +143,29 @@ public class MainActivity extends Activity implements VocabService.Ui {
         });
         box4.addView(rateLbl);
         box4.addView(rate);
+        CheckBox boost = new CheckBox(this);
+        boost.setText("소곤소곤 모드 (작은 목소리 키우기)");
+        boost.setTextColor(INK);
+        boost.setTextSize(15);
+        boost.setChecked(prefs.getBoolean("boost", true));
+        boost.setOnCheckedChangeListener((c, on) -> prefs.edit().putBoolean("boost", on).apply());
+        box4.addView(boost);
+        TextView gainLbl = text("", 15, INK);
+        SeekBar gain = new SeekBar(this);
+        gain.setMax(15); // x1 ~ x16
+        int g0 = prefs.getInt("gain", 6);
+        gain.setProgress(g0 - 1);
+        gainLbl.setText("마이크 키우기 x" + g0 + "  (너무 크면 소리가 찢어져요)");
+        gain.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar s, int v, boolean u) {
+                gainLbl.setText("마이크 키우기 x" + (v + 1) + "  (너무 크면 소리가 찢어져요)");
+                prefs.edit().putInt("gain", v + 1).apply();
+            }
+            @Override public void onStartTrackingTouch(SeekBar s) {}
+            @Override public void onStopTrackingTouch(SeekBar s) {}
+        });
+        box4.addView(gainLbl);
+        box4.addView(gain);
         CheckBox auto = new CheckBox(this);
         auto.setText("자동 업데이트 (앱을 열 때 확인)");
         auto.setTextColor(INK);

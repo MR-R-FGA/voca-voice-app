@@ -11,6 +11,12 @@ import android.content.pm.ServiceInfo;
 import android.media.AudioAttributes;
 import android.media.AudioDeviceCallback;
 import android.media.AudioDeviceInfo;
+import android.media.AudioFormat;
+import android.media.AudioRecord;
+import android.media.MediaRecorder;
+import android.os.ParcelFileDescriptor;
+import java.io.IOException;
+import java.io.OutputStream;
 import android.media.AudioManager;
 import android.os.Bundle;
 import android.os.Handler;
@@ -160,7 +166,24 @@ public class VocabService extends Service implements RecognitionListener, TextTo
         handled = false;
         lastPartialText = "";
         i.putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, getPackageName());
-        status(modeEn() ? "영어 단어를 말하세요" : "뜻을 한국어로 말하세요");
+        ready = false;
+        sessionBoost = false;
+        if (prefs.getBoolean("boost", true) && boostOk && startPump()) {
+            // 소곤소곤 모드: 이어폰 마이크 소리를 직접 받아 키운 다음 인식기에 넘김
+            try {
+                ParcelFileDescriptor[] pipe = ParcelFileDescriptor.createPipe();
+                closeFeed();
+                if (readPfd != null) { try { readPfd.close(); } catch (IOException ignored) {} }
+                readPfd = pipe[0];
+                feed = new ParcelFileDescriptor.AutoCloseOutputStream(pipe[1]);
+                i.putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, readPfd);
+                i.putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, 1);
+                i.putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_ENCODING, AudioFormat.ENCODING_PCM_16BIT);
+                i.putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_SAMPLING_RATE, RATE);
+                sessionBoost = true;
+            } catch (IOException ignored) {}
+        }
+        status((modeEn() ? "영어 단어를 말하세요" : "뜻을 한국어로 말하세요") + (sessionBoost ? " (소곤소곤 모드)" : ""));
         try { sr.startListening(i); } catch (Exception e) { resetRecognizer(800); }
     }
 
@@ -171,6 +194,7 @@ public class VocabService extends Service implements RecognitionListener, TextTo
 
     @Override public void onResults(Bundle b) {
         h.removeCallbacks(commit);
+        closeFeed();
         if (handled) return;
         handled = true;
         errCount = 0;
@@ -181,7 +205,18 @@ public class VocabService extends Service implements RecognitionListener, TextTo
 
     @Override public void onError(int e) {
         h.removeCallbacks(commit);
+        closeFeed();
         if (!running || handled) return;
+        // 인식기가 넘겨준 소리를 못 받는 폰이면 일반 모드로 전환
+        if (sessionBoost && !ready && e != SpeechRecognizer.ERROR_NO_MATCH && e != SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
+            if (++boostFails >= 2) {
+                boostOk = false;
+                stopPump();
+                status("이 폰에서는 소곤소곤 모드를 쓸 수 없어 일반 모드로 바꿨어요");
+                h.postDelayed(this::listen, 1500);
+                return;
+            }
+        }
         switch (e) {
             case SpeechRecognizer.ERROR_NO_MATCH:
             case SpeechRecognizer.ERROR_SPEECH_TIMEOUT:
@@ -197,7 +232,7 @@ public class VocabService extends Service implements RecognitionListener, TextTo
         }
     }
 
-    @Override public void onReadyForSpeech(Bundle p) {}
+    @Override public void onReadyForSpeech(Bundle p) { ready = true; if (sessionBoost) boostFails = 0; }
     @Override public void onBeginningOfSpeech() {}
     @Override public void onRmsChanged(float v) {}
     @Override public void onBufferReceived(byte[] b) {}
@@ -212,6 +247,7 @@ public class VocabService extends Service implements RecognitionListener, TextTo
         handled = true;
         errCount = 0;
         try { sr.cancel(); } catch (Exception ignored) {}
+        closeFeed();
         handle(lastPartial);
     };
 
@@ -232,6 +268,84 @@ public class VocabService extends Service implements RecognitionListener, TextTo
         if (isCmd || exact) h.postDelayed(commit, 450);
     }
     @Override public void onEvent(int t, Bundle b) {}
+
+    /* ---------- 소곤소곤 모드: 직접 녹음 + 증폭 ---------- */
+    static final int RATE = 16000;
+    private AudioRecord rec;
+    private Thread pump;
+    private volatile boolean pumping;
+    private volatile OutputStream feed;
+    private ParcelFileDescriptor readPfd;
+    private boolean boostOk = true, sessionBoost, ready;
+    private int boostFails = 0;
+
+    private AudioDeviceInfo btInput() {
+        for (AudioDeviceInfo d : am.getDevices(AudioManager.GET_DEVICES_INPUTS)) {
+            int t = d.getType();
+            if (t == AudioDeviceInfo.TYPE_BLUETOOTH_SCO || t == AudioDeviceInfo.TYPE_BLE_HEADSET) return d;
+        }
+        return null;
+    }
+
+    private boolean startPump() {
+        if (rec != null) return true;
+        AudioDeviceInfo in = btInput();
+        if (in == null) return false;          // 이어폰 마이크가 아니면 쓰지 않음
+        try {
+            int min = AudioRecord.getMinBufferSize(RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
+            rec = new AudioRecord.Builder()
+                    .setAudioSource(MediaRecorder.AudioSource.VOICE_RECOGNITION) // 잡음 제거가 약해서 작은 소리가 덜 깎임
+                    .setAudioFormat(new AudioFormat.Builder().setSampleRate(RATE)
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setChannelMask(AudioFormat.CHANNEL_IN_MONO).build())
+                    .setBufferSizeInBytes(Math.max(min * 2, 8192))
+                    .build();
+            rec.setPreferredDevice(in);
+            rec.startRecording();
+        } catch (Exception e) {
+            if (rec != null) { try { rec.release(); } catch (Exception ignored) {} }
+            rec = null;
+            return false;
+        }
+        pumping = true;
+        final AudioRecord r = rec;
+        pump = new Thread(() -> {
+            short[] buf = new short[640];          // 40ms
+            byte[] out = new byte[1280];
+            while (pumping) {
+                int n = r.read(buf, 0, buf.length);
+                if (n <= 0) continue;
+                OutputStream o = feed;
+                if (o == null) continue;           // 말하는 동안엔 버림
+                float g = prefs.getInt("gain", 6);
+                for (int k = 0; k < n; k++) {
+                    float v = buf[k] * g, a = Math.abs(v);
+                    if (a > 20000f) a = 20000f + (a - 20000f) * 0.15f;   // 부드럽게 눌러서 찢어짐 방지
+                    if (a > 32767f) a = 32767f;
+                    int s = (int) (v < 0 ? -a : a);
+                    out[2 * k] = (byte) s;
+                    out[2 * k + 1] = (byte) (s >> 8);
+                }
+                try { o.write(out, 0, n * 2); } catch (IOException e) { feed = null; }
+            }
+        }, "voca-pump");
+        pump.start();
+        return true;
+    }
+
+    private void closeFeed() {
+        OutputStream o = feed;
+        feed = null;
+        if (o != null) { try { o.close(); } catch (IOException ignored) {} }
+    }
+
+    private void stopPump() {
+        pumping = false;
+        closeFeed();
+        if (pump != null) { try { pump.join(300); } catch (InterruptedException ignored) {} pump = null; }
+        if (rec != null) { try { rec.stop(); } catch (Exception ignored) {} rec.release(); rec = null; }
+        if (readPfd != null) { try { readPfd.close(); } catch (IOException ignored) {} readPfd = null; }
+    }
 
     /* ---------- 처리 ---------- */
     private void handle(List<String> alts) {
@@ -297,6 +411,7 @@ public class VocabService extends Service implements RecognitionListener, TextTo
         h.removeCallbacksAndMessages(null);
         queue.clear();
         if (sr != null) { try { sr.destroy(); } catch (Exception ignored) {} sr = null; }
+        stopPump();
         if (tts != null) { try { tts.stop(); tts.shutdown(); } catch (Exception ignored) {} tts = null; }
         if (am != null) {
             try { am.unregisterAudioDeviceCallback(devCb); } catch (Exception ignored) {}
